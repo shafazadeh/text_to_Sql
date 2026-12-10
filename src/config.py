@@ -12,6 +12,21 @@ class Settings(BaseSettings):
     db_path: Path = Path("database/sample.db")
 
     max_query_rows: int = Field(default=100, ge=1, le=1000)
+
+    enable_llm_analysis: bool = True
+
+    max_analysis_rows: int = Field(
+        default=30,
+        ge=1,
+        le=100
+    )
+
+    max_analysis_chars: int = Field(
+        default=12000,
+        ge=100,
+        le=50000
+    )
+
     query_timeout_seconds: float = Field(default=5, gt=0, le=30)
     max_question_length: int = Field(default=1000, ge=1)
 

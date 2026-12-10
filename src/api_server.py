@@ -21,6 +21,7 @@ from src.security.authorization import (
 import logging
 
 from src.security.audit import audit_event
+from typing import Any, Literal
 
 logging.basicConfig(level=logging.INFO)
 
@@ -52,21 +53,51 @@ class QueryRequest(BaseModel):
     )
 
 
+
+class QueryResponse(BaseModel):
+
+    query_id: str
+
+    status: str
+
+    question: str = ""
+
+    sql_query: str = ""
+
+    results: list[dict[str, Any]] = Field(
+        default_factory=list
+    )
+
+    count: int = 0
+
+    analysis: str = ""
+
+    analysis_source: Literal[
+        "none",
+        "llm",
+        "local",
+        "fallback"
+    ] = "none"
+
+    error: str | None = None
+
 def hash_sql(sql: str) -> str:
     return sha256(sql.encode("utf-8")).hexdigest()
 
 
 def build_state(
     question: str,
-    user: Principal
+    user: Principal,
+    
 ) -> dict:
 
     return {
-        "question": question,
+      "question": question,
         "schema": [],
         "sql_query": "",
         "results": [],
         "analysis": "",
+        "analysis_source": "none",  
         "error": "",
         "user_id": user.user_id,
         "can_read_sensitive": user.can_read_sensitive,
@@ -90,7 +121,11 @@ def health():
     return {"status": "running"}
 
 
-@app.post("/queries", status_code=201)
+@app.post(
+    "/queries",
+    status_code=201,
+    response_model=QueryResponse
+)
 def create_query(
     body: QueryRequest,
     user: Principal = Depends(get_current_user),
@@ -156,13 +191,12 @@ def create_query(
     with request_lock:
         requests[query_id] = record
 
-    return {
-        "query_id": query_id,
-        "status": record["status"],
-    }
+    return build_response(record)
 
-
-@app.get("/queries/{query_id}")
+@app.get(
+    "/queries/{query_id}",
+    response_model=QueryResponse
+)
 def get_query(
     query_id: str,
     user: Principal = Depends(get_current_user),
@@ -176,21 +210,14 @@ def get_query(
             record is None
             or record["owner_id"] != user.user_id
         ):
+
             raise HTTPException(
                 status_code=404,
                 detail="Query not found"
             )
 
-        result = record.get("result") or {}
-
-        return {
-            "query_id": query_id,
-            "status": record["status"],
-            "results": result.get("results", []),
-            "analysis": result.get("analysis", ""),
-        }
-
-
+    return build_response(record)
+    
 @app.get("/approvals")
 def list_approvals(
     user: Principal = Depends(require_approver),
@@ -324,3 +351,44 @@ def reject_query(
         "reject",
         user
     )
+
+
+def build_response(record: dict) -> dict:
+
+    result = record.get("result") or {}
+
+    completed = record["status"] == "completed"
+
+    results = (
+        result.get("results", [])
+        if completed
+        else []
+    )
+
+    return {
+        "query_id": record["id"],
+        "status": record["status"],
+        "question": result.get("question", ""),
+        "sql_query": (
+            result.get("sql_query", "")
+            if completed
+            else ""
+        ),
+        "results": results,
+        "count": len(results),
+        "analysis": (
+            result.get("analysis", "")
+            if completed
+            else ""
+        ),
+        "analysis_source": (
+            result.get("analysis_source", "none")
+            if completed
+            else "none"
+        ),
+        "error": (
+            "Query could not be completed."
+            if record["status"] == "failed"
+            else None
+        ),
+    }

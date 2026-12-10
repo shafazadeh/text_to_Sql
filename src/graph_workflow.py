@@ -25,15 +25,30 @@ from src.security.risk_policy import (
     classify_query,
     RiskDecision,
 )
+from src.result_analyzer import ResultAnalyzer
 
+import logging
+
+
+from src.security.data_masking import (
+    is_analysis_allowed,
+    sanitize_results,
+)
 
 class GraphState(TypedDict):
+    logger = logging.getLogger(__name__)
     """State for the graph workflow"""
     question: str
     schema: List[dict]
     sql_query: str
     results: List[dict]
     analysis: str
+    analysis_source: Literal[
+    "none",
+    "llm",
+    "local",
+    "fallback"
+    ]
     error: str
     user_id: str
     can_read_sensitive: bool
@@ -51,14 +66,9 @@ class DatabaseGraphWorkflow:
     
    
     def __init__(self, agent: DatabaseQueryAgent):
+
         self.agent = agent
 
-        api_key = os.getenv("API_KEY")
-
-        if not api_key:
-            raise ValueError(
-                "API_KEY environment variable is not set"
-            )
         self.llm = ChatOpenAI(
             model=settings.llm_model,
             temperature=0,
@@ -68,8 +78,9 @@ class DatabaseGraphWorkflow:
             max_retries=2,
         )
 
-        self.workflow = self._create_workflow()
+        self.result_analyzer = ResultAnalyzer(self.llm)
 
+        self.workflow = self._create_workflow()
         
     def _create_workflow(self):
         workflow = StateGraph(GraphState)
@@ -160,12 +171,33 @@ class DatabaseGraphWorkflow:
         return state
     
     def generate_sql(self, state: GraphState) -> dict:
-        sql_query = self.agent.generate_sql(
-            question=state["question"],
-            schema=state["schema"]
-        )
 
-        return {"sql_query": sql_query}
+        try:
+
+            sql_query = self.agent.generate_sql(
+                question=state["question"],
+                schema=state["schema"]
+            )
+
+            if not sql_query:
+                raise ValueError("Empty SQL query")
+
+            return {
+                "sql_query": sql_query,
+                "error": ""
+            }
+
+        except Exception as exc:
+
+            logger.warning(
+                "SQL generation failed: %s",
+                type(exc).__name__
+            )
+
+            return {
+                "sql_query": "",
+                "error": "SQL generation failed."
+            }
 
     def validate_query(self, state: GraphState) -> dict:
         try:
@@ -249,26 +281,91 @@ class DatabaseGraphWorkflow:
             return "approved"
 
         return "rejected"
+    
     def analyze_results(self, state: GraphState) -> dict:
 
         results = state["results"]
 
-        if state["risk_level"] == "review":
+        local_summary = (
+            f"درخواست با موفقیت اجرا شد و "
+            f"{len(results)} ردیف بازگردانده شد."
+        )
+
+        # تحلیل غیرفعال است
+        if not settings.enable_llm_analysis:
+
             return {
-                "analysis": (
-                    f"Query completed successfully. "
-                    f"{len(results)} rows returned. "
-                    "External LLM analysis disabled "
-                    "for sensitive data."
-                )
+                "analysis": local_summary,
+                "analysis_source": "local"
             }
 
-        return {
-            "analysis": (
-                f"Query completed successfully. "
-                f"{len(results)} rows returned."
+        # دیتابیس نتیجه‌ای نداشته است
+        if not results:
+
+            return {
+                "analysis": "هیچ نتیجه‌ای یافت نشد.",
+                "analysis_source": "local"
+            }
+
+        # داده حساس نباید به LLM خارجی ارسال شود
+        if state["risk_level"] != "allow":
+
+            return {
+                "analysis": (
+                    local_summary
+                    + " تحلیل خارجی برای این داده‌ها غیرفعال است."
+                ),
+                "analysis_source": "local"
+            }
+
+        # بررسی مجوز ارسال داده به LLM
+        if not is_analysis_allowed(state["sql_query"]):
+
+            return {
+                "analysis": local_summary,
+                "analysis_source": "local"
+            }
+
+        try:
+
+            safe_results = sanitize_results(results)
+
+        except ValueError:
+
+            return {
+                "analysis": (
+                    local_summary
+                    + " داده‌ها شرایط تحلیل خارجی را ندارند."
+                ),
+                "analysis_source": "local"
+            }
+
+        try:
+
+            analysis = self.result_analyzer.analyze(
+                results=safe_results
             )
-        }
+
+            return {
+                "analysis": analysis,
+                "analysis_source": "llm"
+            }
+
+        except Exception as exc:
+
+            logger.warning(
+                "Result analysis failed: %s",
+                type(exc).__name__
+            )
+
+            return {
+                "analysis": (
+                    local_summary
+                    + " تحلیل هوشمند در حال حاضر در دسترس نیست."
+                ),
+                "analysis_source": "fallback"
+            }
+
     
     def handle_error(self, state: GraphState) -> GraphState:
         """Handle errors in the workflow"""
