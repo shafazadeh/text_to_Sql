@@ -26,7 +26,12 @@ from src.security.risk_policy import (
     RiskDecision,
 )
 from src.result_analyzer import ResultAnalyzer
+from pydantic import ValidationError
 
+from src.sql_generator import (
+    SQLGenerationError,
+    UnsupportedQuestionError,
+)
 import logging
 
 
@@ -170,34 +175,51 @@ class DatabaseGraphWorkflow:
             state["error"] = f"Schema fetch failed: {str(e)}"
         return state
     
+    
     def generate_sql(self, state: GraphState) -> dict:
 
         try:
 
             sql_query = self.agent.generate_sql(
                 question=state["question"],
-                schema=state["schema"]
+                schema=state["schema"],
             )
-
-            if not sql_query:
-                raise ValueError("Empty SQL query")
 
             return {
                 "sql_query": sql_query,
-                "error": ""
+                "error": "",
+            }
+
+        except UnsupportedQuestionError:
+
+            return {
+                "sql_query": "",
+                "error": "Unsupported database question",
+            }
+
+        except (SQLGenerationError, ValidationError):
+
+            logger.warning(
+                "LLM returned invalid structured output"
+            )
+
+            return {
+                "sql_query": "",
+                "error": "Invalid structured output",
             }
 
         except Exception as exc:
 
             logger.warning(
                 "SQL generation failed: %s",
-                type(exc).__name__
+                type(exc).__name__,
             )
 
             return {
                 "sql_query": "",
-                "error": "SQL generation failed."
+                "error": "SQL generation failed",
             }
+
 
     def validate_query(self, state: GraphState) -> dict:
         try:
