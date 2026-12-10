@@ -1,0 +1,90 @@
+@import url('https://fonts.googleapis.com/css2?family=Vazirmatn:wght@100..900&display=swap');
+
+/* General typography */
+
+.stApp {
+	font-family: 'Vazirmatn', sans-serif;
+}
+
+.stApp h1,
+.stApp h2,
+.stApp h3,
+.stApp p,
+.stApp label,
+.stApp input,
+.stApp textarea,
+.stApp button {
+	font-family: 'Vazirmatn', sans-serif;
+}
+
+/* Chat messages */
+
+[data-testid='stChatMessage'] {
+	direction: rtl;
+	text-align: right;
+	border-radius: 12px;
+}
+
+[data-testid='stChatMessageContent'] {
+	direction: rtl;
+	text-align: right;
+	line-height: 2;
+}
+
+[data-testid='stChatMessageContent'] p,
+[data-testid='stChatMessageContent'] li {
+	direction: rtl;
+	text-align: right;
+}
+
+/* Markdown lists */
+
+[data-testid='stChatMessageContent'] ol,
+[data-testid='stChatMessageContent'] ul {
+	padding-right: 24px;
+	padding-left: 0;
+}
+
+/* Chat input */
+
+[data-testid='stChatInput'] textarea {
+	direction: rtl;
+	text-align: right;
+	font-family: 'Vazirmatn', sans-serif;
+}
+
+/* Code and SQL */
+
+[data-testid='stCode'],
+[data-testid='stCode'] pre,
+[data-testid='stCode'] code,
+[data-testid='stMarkdownContainer'] pre,
+[data-testid='stMarkdownContainer'] code {
+	direction: ltr;
+	text-align: left;
+	font-family: 'Consolas', monospace !important;
+}
+
+/* Dataframe */
+
+[data-testid='stDataFrame'] {
+	direction: ltr;
+	text-align: left;
+}
+
+/* Metrics */
+
+[data-testid='stMetricValue'] {
+	font-size: 1.3rem;
+}
+
+[data-testid='stMetric'] {
+	direction: ltr;
+	text-align: left;
+}
+
+/* Sidebar */
+
+[data-testid='stSidebar'] {
+	direction: ltr;
+}

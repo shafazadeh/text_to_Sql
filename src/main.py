@@ -114,6 +114,10 @@ class DatabaseQueryAgent:
             "question": question
         })
 
+        print("\n========== LLM RAW OUTPUT ==========")
+        print(repr(response.content))
+        print("====================================\n")
+
         return response.content.strip()
 
 
