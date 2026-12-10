@@ -7,11 +7,24 @@ from langchain_core.messages import HumanMessage
 import json
 import sys
 from time import sleep
-
+from src.config import settings
+from src.security.sql_validator import (
+    validate_sql,
+    SQLValidationError
+)
+from typing import TypedDict, Literal
 # Add parent directory to path
 sys.path.insert(0, '/app')
 
 from src.main import DatabaseQueryAgent
+from src.security.risk_policy import classify_query
+from langgraph.types import interrupt
+from langgraph.graph import StateGraph, START, END
+from langgraph.checkpoint.memory import InMemorySaver
+from src.security.risk_policy import (
+    classify_query,
+    RiskDecision,
+)
 
 
 class GraphState(TypedDict):
@@ -22,8 +35,17 @@ class GraphState(TypedDict):
     results: List[dict]
     analysis: str
     error: str
+    user_id: str
+    can_read_sensitive: bool
 
+    risk_level: Literal["allow", "review", "deny"]
 
+    approval_status: Literal[
+        "not_required",
+        "pending",
+        "approved",
+        "rejected"
+    ]
 class DatabaseGraphWorkflow:
     """LangGraph workflow for database queries"""
     
@@ -31,59 +53,103 @@ class DatabaseGraphWorkflow:
     def __init__(self, agent: DatabaseQueryAgent):
         self.agent = agent
 
-        api_key = os.getenv("OPENAI_API_KEY")
+        api_key = os.getenv("API_KEY")
 
         if not api_key:
             raise ValueError(
-                "OPENAI_API_KEY environment variable is not set"
+                "API_KEY environment variable is not set"
             )
-
         self.llm = ChatOpenAI(
-            model="gpt-4o",
-            temperature=0.2,
-            api_key=os.getenv("OPENAI_API_KEY"),
-            base_url="https://api.gapgpt.ir/v1"
+            model=settings.llm_model,
+            temperature=0,
+            api_key=settings.api_key.get_secret_value(),
+            base_url=settings.llm_base_url,
+            timeout=30,
+            max_retries=2,
         )
 
         self.workflow = self._create_workflow()
 
         
-    def _create_workflow(self) -> StateGraph:
-        """Create the LangGraph workflow"""
-        
+    def _create_workflow(self):
         workflow = StateGraph(GraphState)
-        
-        # Add nodes
+
         workflow.add_node("fetch_schema", self.fetch_schema)
         workflow.add_node("generate_sql", self.generate_sql)
+        workflow.add_node("validate_sql", self.validate_query)
+        workflow.add_node("assess_risk", self.assess_risk)
+        workflow.add_node("human_approval", self.human_approval)
         workflow.add_node("execute_query", self.execute_query)
         workflow.add_node("analyze_results", self.analyze_results)
         workflow.add_node("handle_error", self.handle_error)
-        
-        # Define edges
-        workflow.set_entry_point("fetch_schema")
-        workflow.add_edge("fetch_schema", "generate_sql")
+
+        workflow.add_edge(START, "fetch_schema")
+
+        def check_error(state):
+            return "error" if state.get("error") else "success"
+
         workflow.add_conditional_edges(
-            "generate_sql",
-            self.check_sql_generation,
+            "fetch_schema",
+            check_error,
             {
-                "success": "execute_query",
+                "success": "generate_sql",
                 "error": "handle_error"
             }
         )
+
+        workflow.add_conditional_edges(
+            "generate_sql",
+            check_error,
+            {
+                "success": "validate_sql",
+                "error": "handle_error"
+            }
+        )
+
+        workflow.add_conditional_edges(
+            "validate_sql",
+            check_error,
+            {
+                "success": "assess_risk",
+                "error": "handle_error"
+            }
+        )
+
+        workflow.add_conditional_edges(
+            "assess_risk",
+            self.route_risk,
+            {
+                "allow": "execute_query",
+                "review": "human_approval",
+                "deny": "handle_error"
+            }
+        )
+
+        workflow.add_conditional_edges(
+            "human_approval",
+            self.route_approval,
+            {
+                "approved": "execute_query",
+                "rejected": "handle_error"
+            }
+        )
+
         workflow.add_conditional_edges(
             "execute_query",
-            self.check_execution,
+            check_error,
             {
                 "success": "analyze_results",
                 "error": "handle_error"
             }
         )
+
         workflow.add_edge("analyze_results", END)
         workflow.add_edge("handle_error", END)
+
+        return workflow.compile(
+            checkpointer=InMemorySaver()
+        )
         
-        return workflow.compile()
-    
     def fetch_schema(self, state: GraphState) -> GraphState:
         """Fetch database schema"""
         try:
@@ -93,41 +159,116 @@ class DatabaseGraphWorkflow:
             state["error"] = f"Schema fetch failed: {str(e)}"
         return state
     
-    def generate_sql(self, state: GraphState) -> GraphState:
-        """Generate SQL from natural language"""
-        try:
-            result = self.agent.natural_language_query(state["question"])
-            state["sql_query"] = result["sql_query"]
-        except Exception as e:
-            state["error"] = f"SQL generation failed: {str(e)}"
-        return state
-    
-    def execute_query(self, state: GraphState) -> GraphState:
-        """Execute the SQL query"""
-        try:
-            results = self.agent.execute_query(state["sql_query"])
-            state["results"] = results
-        except Exception as e:
-            state["error"] = f"Query execution failed: {str(e)}"
-        return state
-    
-    def analyze_results(self, state: GraphState) -> GraphState:
-        """Analyze and summarize results"""
-        try:
-            prompt = f"""Analyze these query results and provide a clear summary:
+    def generate_sql(self, state: GraphState) -> dict:
+        sql_query = self.agent.generate_sql(
+            question=state["question"],
+            schema=state["schema"]
+        )
 
-Question: {state['question']}
-SQL Query: {state['sql_query']}
-Results: {json.dumps(state['results'][:10], indent=2)}
+        return {"sql_query": sql_query}
 
-Provide a concise analysis of what the data shows."""
-            
-            message = HumanMessage(content=prompt)
-            response = self.llm.invoke([message])
-            state["analysis"] = response.content
-        except Exception as e:
-            state["error"] = f"Analysis failed: {str(e)}"
-        return state
+    def validate_query(self, state: GraphState) -> dict:
+        try:
+            sql = validate_sql(state["sql_query"])
+
+            return {
+                "sql_query": sql,
+                "error": ""
+            }
+
+        except SQLValidationError as exc:
+            return {"error": str(exc)}
+    def assess_risk(self, state: GraphState) -> dict:
+
+        decision = classify_query(
+            sql=state["sql_query"],
+            can_read_sensitive=state["can_read_sensitive"]
+        )
+
+        if decision == RiskDecision.DENY:
+            return {
+                "risk_level": "deny",
+                "approval_status": "not_required",
+                "error": "Query denied by security policy"
+            }
+
+        return {
+            "risk_level": decision.value,
+            "approval_status": (
+                "pending"
+                if decision == RiskDecision.REVIEW
+                else "not_required"
+            ),
+            "error": ""
+        }
+    def execute_query(self, state: GraphState) -> dict:
+
+        try:
+            results = self.agent.execute_query(
+                query=state["sql_query"],
+                can_read_sensitive=state["can_read_sensitive"],
+                verified_approval=(
+                    state["approval_status"] == "approved"
+                ),
+            )
+
+            return {
+                "results": results,
+                "error": ""
+            }
+
+        except Exception as exc:
+            return {
+                "results": [],
+                "error": f"Query execution failed: {str(exc)}"
+            }
+        
+    def human_approval(self, state: GraphState) -> dict:
+        decision = interrupt({
+            "type": "sql_approval",
+            "question": state["question"],
+            "sql_query": state["sql_query"],
+            "risk_level": state["risk_level"],
+            "message": "This query requires human approval."
+        })
+
+        if decision == "approve":
+            return {"approval_status": "approved"}
+
+        return {
+            "approval_status": "rejected",
+            "error": "Query was rejected by reviewer"
+        }
+
+    def route_risk(self, state: GraphState) -> str:
+        return state["risk_level"]
+
+
+    def route_approval(self, state: GraphState) -> str:
+        if state["approval_status"] == "approved":
+            return "approved"
+
+        return "rejected"
+    def analyze_results(self, state: GraphState) -> dict:
+
+        results = state["results"]
+
+        if state["risk_level"] == "review":
+            return {
+                "analysis": (
+                    f"Query completed successfully. "
+                    f"{len(results)} rows returned. "
+                    "External LLM analysis disabled "
+                    "for sensitive data."
+                )
+            }
+
+        return {
+            "analysis": (
+                f"Query completed successfully. "
+                f"{len(results)} rows returned."
+            )
+        }
     
     def handle_error(self, state: GraphState) -> GraphState:
         """Handle errors in the workflow"""
@@ -188,7 +329,7 @@ def main():
                 
     except ValueError as e:
         print(f"❌ Error: {e}")
-        print("Please set OPENAI_API_KEY environment variable")
+        print("Please set API_KEY environment variable")
     except Exception as e:
         print(f"❌ Unexpected error: {str(e)}")
 
